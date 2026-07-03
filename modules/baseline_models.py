@@ -41,12 +41,15 @@ def prepare_features(df, feature_cols, target_col):
     mask  = y_raw.notna()
     X_raw, y_raw = X_raw[mask], y_raw[mask]
     for col in X_raw.columns:
-        if X_raw[col].dtype == object:
+        if X_raw[col].dtype == object or not pd.api.types.is_numeric_dtype(X_raw[col]):
             X_raw[col] = X_raw[col].fillna("__missing__")
             le = LabelEncoder()
             X_raw[col] = le.fit_transform(X_raw[col].astype(str))
         else:
-            X_raw[col] = X_raw[col].fillna(X_raw[col].median())
+            try:
+                X_raw[col] = X_raw[col].fillna(float(X_raw[col].median()))
+            except (TypeError, ValueError):
+                X_raw[col] = X_raw[col].fillna(0)
     return X_raw, y_raw
 
 
