@@ -8,8 +8,13 @@
 .stApp { background-color: #07070f; color: #e2e2f0; }
 #MainMenu, footer { visibility: hidden; }
 [data-testid="stHeader"] { background: transparent; }
-[data-testid="stToolbar"], [data-testid="stDeployButton"] { visibility: hidden; }
-[data-testid="stSidebarCollapsedControl"], [data-testid="collapsedControl"] { visibility: visible !important; }
+[data-testid="stDeployButton"] { display: none; }
+[data-testid="stSidebarCollapsedControl"],
+[data-testid="collapsedControl"],
+[data-testid="stExpandSidebarButton"],
+[data-testid="stSidebarCollapseButton"] {
+    visibility: visible !important; opacity: 1 !important; color: #c4b5fd !important;
+}
 
 /* ── HERO ── */
 .hero-wrap {
