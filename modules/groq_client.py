@@ -13,12 +13,52 @@ HEADERS_BASE = {
 }
 
 
+MODELS_URL = "https://api.groq.com/openai/v1/models"
+
+# Tried in order; the first one your key can actually use wins.
+PREFERRED_MODELS = [
+    "llama-3.1-8b-instant",
+    "llama-3.3-70b-versatile",
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "openai/gpt-oss-20b",
+]
+_NOT_CHAT = ("whisper", "tts", "guard", "orpheus", "embed", "playai", "distil")
+_model_cache = {}
+
+
+def _error_detail(resp) -> str:
+    """Pull Groq's own error message out of the response body."""
+    try:
+        return resp.json()["error"]["message"]
+    except Exception:
+        return resp.text[:300]
+
+
+def _resolve_model(api_key: str, headers: dict) -> str:
+    """Ask Groq which models this key can use, so a retired model name
+    can never break the app. Result is cached per key."""
+    if api_key in _model_cache:
+        return _model_cache[api_key]
+    try:
+        r = requests.get(MODELS_URL, headers=headers, timeout=15)
+        r.raise_for_status()
+        ids = [m["id"] for m in r.json().get("data", [])]
+        chat_ids = [i for i in ids if not any(t in i.lower() for t in _NOT_CHAT)]
+        model = next((m for m in PREFERRED_MODELS if m in chat_ids),
+                     chat_ids[0] if chat_ids else PREFERRED_MODELS[0])
+    except Exception:
+        model = PREFERRED_MODELS[0]
+    _model_cache[api_key] = model
+    return model
+
+
 def _post(api_key: str, messages: list, temperature=0.35, max_tokens=500) -> str:
     headers = {**HEADERS_BASE, "Authorization": f"Bearer {api_key}"}
+    model = _resolve_model(api_key, headers)
     resp = requests.post(
         GROQ_URL,
         json={
-            "model": "llama-3.1-8b-instant",
+            "model": model,
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
@@ -26,7 +66,9 @@ def _post(api_key: str, messages: list, temperature=0.35, max_tokens=500) -> str
         headers=headers,
         timeout=30,
     )
-    resp.raise_for_status()
+    if resp.status_code != 200:
+        _model_cache.pop(api_key, None)  # re-resolve next time
+        raise RuntimeError(f"Groq error {resp.status_code} (model: {model}): {_error_detail(resp)}")
     return resp.json()["choices"][0]["message"]["content"].strip()
 
 
