@@ -15,7 +15,7 @@ HEADERS_BASE = {
 
 MODELS_URL = "https://api.groq.com/openai/v1/models"
 
-# Tried in order; the first one your key can actually use wins.
+# Preferred order; anything else your key can use is tried after these.
 PREFERRED_MODELS = [
     "llama-3.1-8b-instant",
     "llama-3.3-70b-versatile",
@@ -23,63 +23,76 @@ PREFERRED_MODELS = [
     "openai/gpt-oss-20b",
 ]
 _NOT_CHAT = ("whisper", "tts", "guard", "orpheus", "embed", "playai", "distil")
-_model_cache = {}
+_candidates_cache = {}
+_active_model = {}
 
 
 def _error_detail(resp) -> str:
-    """Pull Groq's own error message out of the response body."""
     try:
         return resp.json()["error"]["message"]
     except Exception:
-        return resp.text[:300]
+        return resp.text[:200]
 
 
-def _resolve_model(api_key: str, headers: dict) -> str:
-    """Ask Groq which models this key can use, so a retired model name
-    can never break the app. Result is cached per key."""
-    if api_key in _model_cache:
-        return _model_cache[api_key]
+def _candidates(api_key: str, headers: dict) -> list:
+    """Models this key can use, best first."""
+    if api_key in _candidates_cache:
+        return _candidates_cache[api_key]
     try:
         r = requests.get(MODELS_URL, headers=headers, timeout=15)
         r.raise_for_status()
         ids = [m["id"] for m in r.json().get("data", [])]
         chat_ids = [i for i in ids if not any(t in i.lower() for t in _NOT_CHAT)]
-        model = next((m for m in PREFERRED_MODELS if m in chat_ids),
-                     chat_ids[0] if chat_ids else PREFERRED_MODELS[0])
+        ordered = ([m for m in PREFERRED_MODELS if m in chat_ids]
+                   + [i for i in chat_ids if i not in PREFERRED_MODELS])
     except Exception:
-        model = PREFERRED_MODELS[0]
-    _model_cache[api_key] = model
-    return model
+        ordered = []
+    ordered = ordered or list(PREFERRED_MODELS)
+    _candidates_cache[api_key] = ordered
+    return ordered
+
+
+def _is_reasoning(model: str) -> bool:
+    return model.startswith("openai/gpt-oss") or "qwen3" in model or "deepseek-r1" in model
 
 
 def _post(api_key: str, messages: list, temperature=0.35, max_tokens=500) -> str:
+    """Try available models in order until one returns real text."""
     headers = {**HEADERS_BASE, "Authorization": f"Bearer {api_key}"}
-    model = _resolve_model(api_key, headers)
-    if not model.startswith("llama"):      # reasoning models spend tokens "thinking"
-        max_tokens *= 3
-    resp = requests.post(
-        GROQ_URL,
-        json={
+    errors = []
+    for model in _candidates(api_key, headers)[:4]:
+        payload = {
             "model": model,
             "messages": messages,
             "temperature": temperature,
-            "max_tokens": max_tokens,
-        },
-        headers=headers,
-        timeout=30,
-    )
-    if resp.status_code != 200:
-        _model_cache.pop(api_key, None)  # re-resolve next time
-        raise RuntimeError(f"Groq error {resp.status_code} (model: {model}): {_error_detail(resp)}")
-    text = (resp.json()["choices"][0]["message"].get("content") or "").strip()
-    if not text:
-        raise RuntimeError(f"Model '{model}' returned an empty reply. Try again.")
-    return text
+            # reasoning models "think" first, so they need a bigger budget
+            "max_tokens": max_tokens * 4 if _is_reasoning(model) else max_tokens,
+        }
+        if model.startswith("openai/gpt-oss"):
+            payload["reasoning_effort"] = "low"
+        for _ in range(2):
+            resp = requests.post(GROQ_URL, json=payload, headers=headers, timeout=45)
+            if resp.status_code == 400 and "reasoning_effort" in payload:
+                payload.pop("reasoning_effort")   # model rejected the option; retry plain
+                continue
+            break
+        if resp.status_code == 401:
+            raise RuntimeError("Invalid or expired Groq API key (401). Create a new key at console.groq.com/keys.")
+        if resp.status_code != 200:
+            errors.append(f"{model}: {resp.status_code} {_error_detail(resp)}")
+            continue
+        text = (resp.json()["choices"][0]["message"].get("content") or "").strip()
+        if text:
+            _active_model[api_key] = model
+            return text
+        errors.append(f"{model}: empty reply")
+    _candidates_cache.pop(api_key, None)
+    raise RuntimeError("No Groq model produced a reply. " + " | ".join(errors))
 
 
 def get_active_model(api_key: str) -> str:
-    """Model name last used for this key (for display)."""
-    return _model_cache.get(api_key, PREFERRED_MODELS[0])
+    """Model that produced the last successful reply (for display)."""
+    return _active_model.get(api_key, "Groq")
 
 
 def generate_narrative(api_key: str, context_summary: str) -> str:
