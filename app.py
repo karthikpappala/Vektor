@@ -120,22 +120,25 @@ st.markdown(f"""
     <strong>{data['n_rows']:,} rows</strong>, 
     <strong>{data['n_cols']} columns</strong>, 
     quality score <strong style="color:{qs_color}">{qs}/100</strong>.
-    Use the sidebar to explore each analysis.
+    Use the buttons below to explore each analysis.
 </div>""", unsafe_allow_html=True)
 
 
 # ── Navigation (works even if sidebar is collapsed) ───────────────────────────
+import glob
 st.markdown('<p class="section-header">Explore Your Data</p>', unsafe_allow_html=True)
-n1, n2, n3 = st.columns(3)
-with n1:
-    st.page_link("pages/1_EDA.py", label="EDA Report", icon="📊", use_container_width=True)
-    st.page_link("pages/4_AI_Narrative.py", label="AI Narrative", icon="🧠", use_container_width=True)
-with n2:
-    st.page_link("pages/2_ML_Readiness.py", label="ML Readiness", icon="🎯", use_container_width=True)
-    st.page_link("pages/5_Chat.py", label="Chat", icon="💬", use_container_width=True)
-with n3:
-    st.page_link("pages/3_Baseline_Models.py", label="Baseline Models", icon="🌲", use_container_width=True)
-    st.page_link("pages/6_Preprocessing_Script.py", label="Preprocessing Script", icon="📄", use_container_width=True)
+_pages_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pages")
+_nav = [("1", "EDA Report", "📊"), ("2", "ML Readiness", "🎯"),
+        ("3", "Baseline Models", "🌲"), ("4", "AI Narrative", "🧠"),
+        ("5", "Chat", "💬"), ("6", "Preprocessing Script", "📄")]
+_cols = st.columns(3)
+for _i, (_num, _label, _icon) in enumerate(_nav):
+    _match = sorted(glob.glob(os.path.join(_pages_dir, f"{_num}_*.py")))
+    if not _match:
+        continue
+    with _cols[_i % 3]:
+        st.page_link(f"pages/{os.path.basename(_match[0])}", label=_label,
+                     icon=_icon, use_container_width=True)
 
 # Preview
 st.markdown('<p class="section-header">Data Preview</p>', unsafe_allow_html=True)
