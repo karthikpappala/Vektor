@@ -55,6 +55,8 @@ def _resolve_model(api_key: str, headers: dict) -> str:
 def _post(api_key: str, messages: list, temperature=0.35, max_tokens=500) -> str:
     headers = {**HEADERS_BASE, "Authorization": f"Bearer {api_key}"}
     model = _resolve_model(api_key, headers)
+    if not model.startswith("llama"):      # reasoning models spend tokens "thinking"
+        max_tokens *= 3
     resp = requests.post(
         GROQ_URL,
         json={
@@ -69,7 +71,15 @@ def _post(api_key: str, messages: list, temperature=0.35, max_tokens=500) -> str
     if resp.status_code != 200:
         _model_cache.pop(api_key, None)  # re-resolve next time
         raise RuntimeError(f"Groq error {resp.status_code} (model: {model}): {_error_detail(resp)}")
-    return resp.json()["choices"][0]["message"]["content"].strip()
+    text = (resp.json()["choices"][0]["message"].get("content") or "").strip()
+    if not text:
+        raise RuntimeError(f"Model '{model}' returned an empty reply. Try again.")
+    return text
+
+
+def get_active_model(api_key: str) -> str:
+    """Model name last used for this key (for display)."""
+    return _model_cache.get(api_key, PREFERRED_MODELS[0])
 
 
 def generate_narrative(api_key: str, context_summary: str) -> str:
