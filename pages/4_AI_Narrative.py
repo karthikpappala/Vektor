@@ -3,7 +3,8 @@ import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import streamlit as st
-from modules.groq_client import generate_narrative
+import html
+from modules.groq_client import generate_narrative, get_active_model
 from modules.context_builder import build_dataset_context
 
 st.set_page_config(page_title="Vektor · Narrative", page_icon="🧠", layout="wide")
@@ -44,11 +45,16 @@ if generate and api_key:
             context = build_dataset_context(df, d)
             narrative = generate_narrative(api_key, context)
             st.session_state["ai_narrative"] = narrative
+            st.session_state["ai_model"] = get_active_model(api_key)
         except Exception as e:
             st.markdown(f'<div class="alert-warn">⚠ Failed: {e}</div>', unsafe_allow_html=True)
 
-if "ai_narrative" in st.session_state:
-    st.markdown(f"""<div class="narrative-wrap">
-        <div class="narrative-badge">✨ AI-Generated &nbsp;·&nbsp; Llama 3.1 via Groq</div>
-        <div class="narrative-text">{st.session_state['ai_narrative']}</div>
-    </div>""", unsafe_allow_html=True)
+if st.session_state.get("ai_narrative"):
+    _model = st.session_state.get("ai_model", "Groq")
+    _body = "".join(f"<p>{html.escape(para)}</p>"
+                    for para in st.session_state["ai_narrative"].split("\n") if para.strip())
+    st.markdown(
+        '<div class="narrative-wrap">'
+        f'<div class="narrative-badge">✨ AI-Generated &nbsp;·&nbsp; {html.escape(_model)} via Groq</div>'
+        f'<div class="narrative-text">{_body}</div></div>',
+        unsafe_allow_html=True)
