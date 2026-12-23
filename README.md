@@ -1,62 +1,47 @@
 ---
 title: Vektor
 emoji: ⚡
-colorFrom: purple
-colorTo: blue
+colorFrom: green
+colorTo: gray
 sdk: docker
 app_port: 7860
 pinned: false
 license: mit
 ---
 
-# ⚡ Vektor — AI-Powered Data Intelligence
+# Vektor
 
-> Upload any dataset. Instantly understand it. Know exactly what to do with it.
+Explore a spreadsheet, compare tabular ML baselines, and inspect the evidence behind the results.
 
-Vektor is an end-to-end data analysis assistant that takes any CSV or Excel file and automatically runs EDA, detects ML problem type, trains baseline models, generates an AI narrative, and lets you chat with your data — all in one place.
+[Hugging Face Space](https://huggingface.co/spaces/Karthikp1703/Vektor)
 
----
+Open **Overview → Load sample dataset → Model benchmark → Run benchmark** to try the demo. Data exploration, benchmarks, calculations, and script exports run without an API key. The optional AI report and chat use a session-only Groq key.
 
-## Features
+## Reproducible sample benchmark
 
-| Page | What it does |
-|------|-------------|
-| 🏠 **Home** | Upload dataset, instant quality score + preview |
-| 📊 **EDA** | Column intelligence, distributions, correlations, quality alerts |
-| 🎯 **ML Readiness** | Problem type detection, readiness score, preprocessing checklist |
-| 🌲 **Baseline Models** | Auto-train RF + LightGBM + Logistic Regression with leakage detection & CV |
-| 🧠 **AI Narrative** | Groq-powered plain-English story grounded in real computed facts |
-| 💬 **Chat** | Ask anything about your dataset in plain English |
-| 📄 **Preprocessing Script** | Download a ready-to-run Python script with your column names baked in |
+The demo uses scikit-learn’s breast cancer dataset with ten numeric predictors and 5% simulated missing values in two columns. These are software benchmark results for this dataset.
 
----
+| Model | Training CV macro F1 | Holdout macro F1 |
+| --- | ---: | ---: |
+| Dummy majority class | 0.385 | 0.387 |
+| Logistic regression | 0.920 | |
+| Random forest | 0.922 | |
+| LightGBM | 0.929 | 0.953 |
 
-## Tech Stack
+The local run used 455 training rows, three stratified training folds and 114 holdout rows. Each fold independently fits its feature screen, imputation, scaling and encoding. The holdout measures the selected model and dummy baseline after cross-validation. Scores depend on the dataset and installed library versions.
 
-- **Frontend:** Streamlit multi-page app
-- **ML:** scikit-learn, LightGBM, pandas, numpy
-- **AI:** Groq API (Llama 3.1-8b-instant)
-- **Deployment:** Docker on HuggingFace Spaces
-
----
-
-## How to Use
-
-1. Upload a CSV or Excel file on the Home page
-2. Navigate through the sidebar pages
-3. For AI Narrative and Chat — enter your free [Groq API key](https://console.groq.com/keys)
-
----
-
-## Local Setup
+## Run locally
 
 ```bash
-git clone https://github.com/karthikpappala/Vektor
-cd Vektor
-pip install -r requirements.txt
-streamlit run app.py
+python -m pip install -r requirements.txt
+python -m streamlit run app.py
 ```
 
----
+## Workload limits
 
-Built by [Karthik Pappala](https://github.com/karthikpappala) · IIITDM Kurnool · AI & Data Science
+- Imports accept CSV or the first sheet of XLS/XLSX files, up to 25 MB, 150 columns, 100,000 rows and 2 million cells.
+- Charts use up to 10,000 rows. Benchmark runs use up to 12,000 unique labeled rows, at most three training folds and one training job per app process.
+- The benchmark uses random splits for independent rows. For repeated entities or time-ordered data, use a split designed for that dataset.
+- Uploaded datasets and computed results are scoped to the active Streamlit session. Starting a new dataset clears derived results. AI requests send computed summaries, column names and any aggregate preview shown in the chat disclosure to Groq.
+
+Built by [Karthik Pappala](https://github.com/karthikpappala).
