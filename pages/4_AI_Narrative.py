@@ -16,10 +16,13 @@ if st.button("Generate report", type="primary", disabled=not api_key.strip()):
     with st.spinner("Writing the report…"):
         try:
             context = build_dataset_context(data, st.session_state.get("train_result"))
-            st.session_state["ai_narrative"] = generate_narrative(api_key.strip(), context)
+            report, model = generate_narrative(api_key.strip(), context)
+            st.session_state["ai_narrative"] = (report, model)
         except Exception:
             st.error("Groq couldn’t generate a report. Check the API key and try again.")
 if "ai_narrative" in st.session_state:
     with st.container(border=True):
         st.subheader("Dataset brief")
-        st.markdown(st.session_state["ai_narrative"])
+        report, model = st.session_state["ai_narrative"]
+        st.caption(f"Generated with {model} via Groq")
+        st.markdown(report)

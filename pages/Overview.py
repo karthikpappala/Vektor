@@ -59,3 +59,10 @@ with st.container(border=True):
 left, right = st.columns(2)
 left.page_link("pages/1_EDA.py", label="Explore the dataset", icon=":material/monitoring:", width="stretch")
 right.page_link("pages/3_Baseline_Models.py", label="Run a benchmark", icon=":material/arrow_forward:", width="stretch")
+
+with st.expander("More workspace pages"):
+    first, second = st.columns(2)
+    first.page_link("pages/2_ML_Readiness.py", label="Data readiness", icon=":material/checklist:")
+    first.page_link("pages/4_AI_Narrative.py", label="AI report", icon=":material/summarize:")
+    second.page_link("pages/5_Chat.py", label="Ask the data", icon=":material/chat:")
+    second.page_link("pages/Processing_Script.py", label="Export pipeline", icon=":material/code:")

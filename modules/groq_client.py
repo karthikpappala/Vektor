@@ -23,8 +23,6 @@ PREFERRED_MODELS = [
     "openai/gpt-oss-20b",
 ]
 _NOT_CHAT = ("whisper", "tts", "guard", "orpheus", "embed", "playai", "distil")
-_candidates_cache = {}
-_active_model = {}
 
 
 def _error_detail(resp) -> str:
@@ -34,10 +32,8 @@ def _error_detail(resp) -> str:
         return resp.text[:200]
 
 
-def _candidates(api_key: str, headers: dict) -> list:
+def _candidates(headers: dict) -> list:
     """Models this key can use, best first."""
-    if api_key in _candidates_cache:
-        return _candidates_cache[api_key]
     try:
         r = requests.get(MODELS_URL, headers=headers, timeout=15)
         r.raise_for_status()
@@ -47,20 +43,18 @@ def _candidates(api_key: str, headers: dict) -> list:
                    + [i for i in chat_ids if i not in PREFERRED_MODELS])
     except Exception:
         ordered = []
-    ordered = ordered or list(PREFERRED_MODELS)
-    _candidates_cache[api_key] = ordered
-    return ordered
+    return ordered or list(PREFERRED_MODELS)
 
 
 def _is_reasoning(model: str) -> bool:
     return model.startswith("openai/gpt-oss") or "qwen3" in model or "deepseek-r1" in model
 
 
-def _post(api_key: str, messages: list, temperature=0.35, max_tokens=500) -> str:
+def _post(api_key: str, messages: list, temperature=0.35, max_tokens=500) -> tuple[str, str]:
     """Try available models in order until one returns real text."""
     headers = {**HEADERS_BASE, "Authorization": f"Bearer {api_key}"}
     errors = []
-    for model in _candidates(api_key, headers)[:4]:
+    for model in _candidates(headers)[:4]:
         payload = {
             "model": model,
             "messages": messages,
@@ -83,19 +77,12 @@ def _post(api_key: str, messages: list, temperature=0.35, max_tokens=500) -> str
             continue
         text = (resp.json()["choices"][0]["message"].get("content") or "").strip()
         if text:
-            _active_model[api_key] = model
-            return text
+            return text, model
         errors.append(f"{model}: empty reply")
-    _candidates_cache.pop(api_key, None)
     raise RuntimeError("No Groq model produced a reply. " + " | ".join(errors))
 
 
-def get_active_model(api_key: str) -> str:
-    """Model that produced the last successful reply (for display)."""
-    return _active_model.get(api_key, "Groq")
-
-
-def generate_narrative(api_key: str, context_summary: str) -> str:
+def generate_narrative(api_key: str, context_summary: str) -> tuple[str, str]:
     system = (
         "You are a senior data analyst writing a short narrative briefing for a colleague. "
         "You have been given pre-computed findings about a dataset. Write 3-4 short paragraphs "
@@ -114,4 +101,5 @@ def generate_narrative(api_key: str, context_summary: str) -> str:
 
 def chat_turn(api_key: str, system_prompt: str, history: list) -> str:
     messages = [{"role": "system", "content": system_prompt}] + history
-    return _post(api_key, messages, temperature=0.3, max_tokens=350)
+    text, _ = _post(api_key, messages, temperature=0.3, max_tokens=350)
+    return text

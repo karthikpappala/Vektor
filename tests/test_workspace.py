@@ -116,3 +116,23 @@ class AppTests(unittest.TestCase):
         self.assertEqual(app.metric[0].value, "3")
         for key in ("train_result", "ai_narrative", "chat_history", "computed_evidence"):
             self.assertNotIn(key, app.session_state)
+
+
+class GroqTests(unittest.TestCase):
+    def test_report_falls_back_and_displays_successful_model(self):
+        from unittest.mock import Mock, patch
+
+        from modules.groq_client import generate_narrative
+
+        models = Mock()
+        models.json.return_value = {"data": [{"id": "llama-3.1-8b-instant"}, {"id": "llama-3.3-70b-versatile"}]}
+        first = Mock(status_code=404, text="Unavailable")
+        first.json.return_value = {"error": {"message": "Unavailable"}}
+        second = Mock(status_code=200)
+        second.json.return_value = {"choices": [{"message": {"content": "Computed report."}}]}
+        with patch("modules.groq_client.requests.get", return_value=models), patch(
+            "modules.groq_client.requests.post", side_effect=[first, second],
+        ) as post:
+            report, model = generate_narrative("test-token", "569 rows")
+        self.assertEqual((report, model), ("Computed report.", "llama-3.3-70b-versatile"))
+        self.assertEqual(post.call_count, 2)
