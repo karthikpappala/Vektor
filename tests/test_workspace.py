@@ -1,4 +1,5 @@
 import io
+import json
 from pathlib import Path
 import unittest
 
@@ -79,6 +80,23 @@ class BenchmarkTests(unittest.TestCase):
 
 
 class AppTests(unittest.TestCase):
+    def test_explorer_renders_heatmap_and_refreshes_with_selected_columns(self):
+        app = AppTest.from_file(str(APP_PATH), default_timeout=30).run()
+        contents = b"sales,discount,part_a,part_b\n1,4,7,\n2,3,8,\n3,2,,9\n4,1,,10\n"
+        app.file_uploader[0].set_value(("correlation.csv", contents, "text/csv")).run()
+        app.switch_page("pages/1_EDA.py").run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.dataframe[-1].value.loc["sales", "discount"], -1)
+        self.assertTrue(pd.isna(app.dataframe[-1].value.loc["part_a", "part_b"]))
+        app.multiselect[0].set_value(["discount", "sales"]).run()
+        self.assertFalse(app.exception)
+        spec = json.loads(app.get("vega_lite_chart")[-1].proto.spec)
+        tiles = spec["layer"][0]
+        self.assertEqual(tiles["mark"]["type"], "rect")
+        self.assertEqual(tiles["encoding"]["x"]["sort"], ["discount", "sales"])
+        self.assertEqual(tiles["encoding"]["color"]["condition"]["scale"]["domain"], [-1, 0, 1])
+        self.assertEqual(app.dataframe[-1].value.shape, (2, 2))
+
     def test_sample_runs_all_pages_and_close_clears_results(self):
         app = AppTest.from_file(str(APP_PATH), default_timeout=60).run()
         next(button for button in app.button if button.label == "Load sample dataset").click().run()
