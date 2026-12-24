@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer, make_column_selector
 from sklearn.impute import SimpleImputer
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import GroupShuffleSplit, train_test_split
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
@@ -34,9 +34,19 @@ def prepare_features(path, target, classification=False):
     predictors = [name for name in frame if name != target and name not in EXCLUDED_COLUMNS]
     frame = frame[[*predictors, target]].dropna(subset=[target]).drop_duplicates()
     y = frame.pop(target)
-    X_train, X_test, y_train, y_test = train_test_split(
-        frame, y, test_size=0.2, random_state=42, stratify=y if classification else None,
-    )
+    groups = pd.util.hash_pandas_object(frame, index=False)
+    if groups.duplicated().any():
+        splitter = GroupShuffleSplit(n_splits=24, test_size=0.2, random_state=42)
+        for train, test in splitter.split(frame, y, groups):
+            if not classification or y.iloc[train].nunique() == y.iloc[test].nunique() == y.nunique():
+                X_train, X_test, y_train, y_test = frame.iloc[train], frame.iloc[test], y.iloc[train], y.iloc[test]
+                break
+        else:
+            raise ValueError("Can't split identical predictor groups while preserving all target classes.")
+    else:
+        X_train, X_test, y_train, y_test = train_test_split(
+            frame, y, test_size=0.2, random_state=42, stratify=y if classification else None,
+        )
     kept = [name for name in X_train if X_train[name].nunique() > 1 and X_train[name].isna().mean() < 0.5]
     if not kept:
         raise ValueError("No usable predictors remain.")

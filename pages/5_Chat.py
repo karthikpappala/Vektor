@@ -30,6 +30,8 @@ with compute:
         label = calc + (f" of {col}" if col else "") + (f" by {grouping}" if grouping else "")
         st.subheader(label)
         st.dataframe(evidence, hide_index=True, width="stretch")
+        if evidence.isna().to_numpy().any():
+            st.caption("Blank cells indicate a missing group label or an aggregate with no observed values.")
         st.caption(f"Computed from {len(df):,} dataset rows. Showing {len(evidence):,} of {group_count:,} results.")
 
 with chat:

@@ -69,9 +69,11 @@ def sample_dataset():
 def profile_dataset(df):
     missing = df.isna().mean()
     unique = df.nunique()
-    duplicates = int(df.duplicated().sum())
+    repeated = df.duplicated()
+    duplicates = int(repeated.sum())
+    distinct_rows = df.loc[~repeated] if duplicates else df
     numeric = df.select_dtypes(include="number").columns
-    ids = [col for col in df if is_id_column(df[col], col, int(unique[col]))]
+    ids = [col for col in df if is_id_column(distinct_rows[col], col, int(unique[col]))]
     constants = unique[unique <= 1].index.tolist()
     analytical = [col for col in numeric if col not in ids and col not in constants]
     categories = df.select_dtypes(include=["object", "string", "category", "bool"]).columns.tolist()

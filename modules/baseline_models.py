@@ -10,7 +10,10 @@ from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, mean_absolute_error, mean_squared_error, r2_score
-from sklearn.model_selection import KFold, StratifiedKFold, cross_val_score, train_test_split
+from sklearn.model_selection import (
+    GroupKFold, GroupShuffleSplit, KFold, StratifiedGroupKFold, StratifiedKFold,
+    cross_val_score, train_test_split,
+)
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
@@ -51,19 +54,36 @@ class FeatureScreen(BaseEstimator, TransformerMixin):
 
 
 def _is_target_copy(values, target):
-    if values.isna().any():
+    observed = values.notna()
+    if not observed.any():
         return False
+    target_labels = target.nunique()
+    values, target = values[observed], target[observed]
     if pd.api.types.is_numeric_dtype(values) and pd.api.types.is_numeric_dtype(target):
         if np.array_equal(values.to_numpy(dtype=float), target.to_numpy(dtype=float)):
             return True
     if values.astype(str).eq(target.astype(str)).all():
         return True
-    # Catch recoded copies only where all labels have repeat support. Unique IDs
-    # and continuous measurements cannot pass this test.
-    if not 2 <= target.nunique() <= 20 or values.nunique() != target.nunique():
+    # Require a one-to-one mapping with high agreement for every label. This
+    # avoids confusing a majority-class predictor with a copy of the target.
+    count = values.nunique()
+    if not 2 <= count <= 20 or count != target_labels or target.nunique() != target_labels:
         return False
-    pairs = pd.DataFrame({"predictor": values, "target": target})
-    return pairs.groupby("predictor", observed=True).size().min() >= 3 and len(pairs.drop_duplicates()) == target.nunique()
+    table = pd.crosstab(values, target).to_numpy()
+    dominant = table.argmax(axis=1)
+    if np.unique(dominant).size != count:
+        return False
+    matched = table[np.arange(count), dominant]
+    predictor_totals = table.sum(axis=1)
+    target_totals = table.sum(axis=0)[dominant]
+    if (matched == predictor_totals).all() and (matched >= 3).all():
+        return True
+    return bool(
+        (matched >= 10).all()
+        and matched.sum() / table.sum() >= 0.97
+        and (matched / predictor_totals >= 0.95).all()
+        and (matched / target_totals >= 0.95).all()
+    )
 
 
 def build_pipeline(model):
@@ -118,12 +138,65 @@ def split_data(df, target, feature_cols, task):
         test_size = max(int(np.ceil(len(y) * 0.2)), len(counts))
     else:
         test_size = 0.2
-    train, test, y_train, y_test = train_test_split(
-        clean[feature_cols], y, test_size=test_size, random_state=SEED, stratify=stratify,
-    )
-    if classification and (y_test.nunique() < len(counts) or y_train.value_counts().min() < 2):
-        raise ValueError("Some classes are too rare for this split. Collect more examples or combine sparse labels.")
-    return train, test, y_train, y_test, available
+    X = clean[feature_cols]
+    groups = _predictor_groups(X)
+    if not groups.duplicated().any():
+        train, test, y_train, y_test = train_test_split(
+            X, y, test_size=test_size, random_state=SEED, stratify=stratify,
+        )
+        if classification and (y_test.nunique() < len(counts) or y_train.value_counts().min() < 2):
+            raise ValueError("Some classes are too rare for this split. Collect more examples or combine sparse labels.")
+        return train, test, y_train, y_test, available
+
+    if groups.nunique() < 4:
+        raise ValueError("Use at least four distinct predictor rows for a separate holdout and training folds.")
+    splitter = GroupShuffleSplit(n_splits=24, test_size=0.2, random_state=SEED)
+    candidates = []
+    if classification:
+        proportions = y.value_counts(normalize=True)
+    for train_rows, test_rows in splitter.split(X, y, groups):
+        if len(train_rows) < 12 or len(test_rows) < 4 or groups.iloc[train_rows].nunique() < 3:
+            continue
+        score = abs(len(test_rows) / len(y) - 0.2)
+        if classification:
+            train_classes = pd.DataFrame({"label": y.iloc[train_rows], "group": groups.iloc[train_rows]})
+            test_proportions = y.iloc[test_rows].value_counts(normalize=True)
+            groups_per_class = train_classes.groupby("label")["group"].nunique()
+            groups_per_class = groups_per_class.reindex(proportions.index, fill_value=0)
+            if len(test_proportions) != len(proportions) or groups_per_class.min() < 2:
+                continue
+            score += (proportions - test_proportions).abs().sum()
+        candidates.append((score, train_rows, test_rows))
+    if not candidates:
+        raise ValueError("Can't create a reliable holdout without splitting identical predictor rows. Add distinct training examples.")
+    _, train_rows, test_rows = min(candidates, key=lambda candidate: candidate[0])
+    return X.iloc[train_rows], X.iloc[test_rows], y.iloc[train_rows], y.iloc[test_rows], available
+
+
+def _predictor_groups(frame):
+    return pd.util.hash_pandas_object(frame, index=False)
+
+
+def _training_folds(X, y, classification):
+    groups = _predictor_groups(X)
+    if not groups.duplicated().any():
+        if classification:
+            folds = min(3, int(y.value_counts().min()))
+            return StratifiedKFold(n_splits=folds, shuffle=True, random_state=SEED)
+        return KFold(n_splits=3, shuffle=True, random_state=SEED)
+    if not classification:
+        return list(GroupKFold(n_splits=3).split(X, y, groups))
+
+    classes = y.nunique()
+    for folds in (3, 2):
+        if y.value_counts().min() < folds:
+            continue
+        for seed in (SEED, SEED + 1, SEED + 2):
+            splitter = StratifiedGroupKFold(n_splits=folds, shuffle=True, random_state=seed)
+            splits = list(splitter.split(X, y, groups))
+            if all(y.iloc[train].nunique() == classes and y.iloc[val].nunique() == classes for train, val in splits):
+                return splits
+    raise ValueError("Can't preserve all labels in separate training folds. Add distinct examples for each class.")
 
 
 def train_models(df, target_col, excluded_cols=(), task=None):
@@ -150,8 +223,6 @@ def _evaluate(df, target, features, task):
         }
         if LGBMClassifier is not None:
             models["LightGBM"] = LGBMClassifier(n_estimators=100, verbosity=-1, n_jobs=1, random_state=SEED, class_weight="balanced")
-        folds = min(3, int(y_train.value_counts().min()))
-        cv = StratifiedKFold(n_splits=folds, shuffle=True, random_state=SEED)
         scoring = "f1_macro"
     else:
         models = {
@@ -161,9 +232,9 @@ def _evaluate(df, target, features, task):
         }
         if LGBMRegressor is not None:
             models["LightGBM"] = LGBMRegressor(n_estimators=100, verbosity=-1, n_jobs=1, random_state=SEED)
-        cv = KFold(n_splits=3, shuffle=True, random_state=SEED)
         scoring = "neg_mean_absolute_error"
 
+    cv = _training_folds(X_train, y_train, classification)
     results = {}
     for name, model in models.items():
         scores = cross_val_score(build_pipeline(model), X_train, y_train, cv=cv, scoring=scoring, n_jobs=1, error_score="raise")
@@ -194,6 +265,6 @@ def _evaluate(df, target, features, task):
     return {
         "results": results, "task": task, "target": target, "winner": winner, "baseline": baseline,
         "n_available": available, "n_total": len(X_train) + len(X_test), "n_test": len(X_test),
-        "cv_folds": cv.n_splits, "leaky_cols": screen.target_copies_,
+        "cv_folds": cv.get_n_splits() if hasattr(cv, "get_n_splits") else len(cv), "leaky_cols": screen.target_copies_,
         "feature_cols": screen.feature_names_, "confusion_matrix": matrix,
     }

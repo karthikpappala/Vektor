@@ -28,7 +28,7 @@ def build_dataset_context(data, benchmark=None, evidence=None):
     if evidence is not None:
         summary = evidence.head(8).copy()
         for column in summary:
-            summary[column] = summary[column].astype(str).str.slice(0, 80)
+            summary[column] = summary[column].astype("string").fillna("(no value)").str.slice(0, 80)
         parts.append("Computed aggregate preview (up to 8 rows):\n" + summary.to_csv(index=False))
     return "\n".join(parts)
 

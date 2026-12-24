@@ -136,3 +136,56 @@ class GroqTests(unittest.TestCase):
             report, model = generate_narrative("test-token", "569 rows")
         self.assertEqual((report, model), ("Computed report.", "llama-3.3-70b-versatile"))
         self.assertEqual(post.call_count, 2)
+
+
+class ReviewRegressionTests(unittest.TestCase):
+    def test_identifier_survives_exact_row_duplicates(self):
+        from modules.datasets import profile_dataset
+
+        frame = pd.DataFrame({"order_id": [1, 2, 3, 3], "amount": [20, 21, 22, 22]})
+        result = profile_dataset(frame)
+        self.assertEqual(result["id_cols"], ["order_id"])
+        self.assertEqual(result["n_dupes"], 1)
+
+    def test_all_missing_sum_and_literal_group_label(self):
+        frame = pd.DataFrame({"group": ["A", "(missing)", None], "amount": [5.0, 0.0, np.nan]})
+        table, count = compute_summary(frame, "Sum", "amount", "group")
+        self.assertEqual(count, 3)
+        self.assertEqual(table.loc[table["Group"].eq("(missing)"), "Sum"].item(), 0)
+        self.assertTrue(pd.isna(table.loc[table["Group"].isna(), "Sum"].item()))
+        empty, _ = compute_summary(frame.iloc[[-1]], "Sum", "amount")
+        self.assertTrue(pd.isna(empty["Sum"].item()))
+
+    def test_feature_screen_removes_noisy_recoding_and_keeps_ordinary_signal(self):
+        target = pd.Series(np.repeat(["no", "yes"], 100))
+        proxy = np.repeat(["kept", "refunded"], 100)
+        proxy[[0, 1, 100, 101]] = ["refunded", "refunded", "kept", "kept"]
+        ordinary = proxy.copy()
+        ordinary[10:30] = "refunded"
+        frame = pd.DataFrame({"proxy": proxy, "ordinary": ordinary})
+        screen = FeatureScreen().fit(frame, target)
+        self.assertEqual(screen.target_copies_, ["proxy"])
+        self.assertEqual(screen.feature_names_, ["ordinary"])
+
+    def test_holdout_and_cv_keep_matching_predictors_together(self):
+        from modules.baseline_models import _training_folds
+
+        frame = pd.DataFrame({"signal": np.repeat(np.arange(40), 2), "label": ["no", "yes"] * 40})
+        X_train, X_test, y_train, _, _ = split_data(frame, "label", ["signal"], "classification")
+        self.assertTrue(set(X_train["signal"]).isdisjoint(X_test["signal"]))
+        for train, validation in _training_folds(X_train, y_train, classification=True):
+            self.assertTrue(set(X_train.iloc[train]["signal"]).isdisjoint(X_train.iloc[validation]["signal"]))
+            self.assertEqual(y_train.iloc[validation].nunique(), 2)
+
+    def test_draft_benchmark_change_clears_old_outputs(self):
+        app = AppTest.from_file(str(APP_PATH), default_timeout=60).run()
+        next(button for button in app.button if button.label == "Load sample dataset").click().run()
+        app.switch_page("pages/3_Baseline_Models.py").run()
+        next(button for button in app.button if button.label == "Run benchmark").click().run()
+        self.assertIn("train_result", app.session_state)
+        app.session_state["ai_narrative"] = ("Previous result", "test")
+        app.session_state["chat_history"] = [{"role": "assistant", "content": "Previous result"}]
+        app.selectbox[0].select("mean radius").run()
+        self.assertFalse(app.exception)
+        for key in ("train_result", "ai_narrative", "chat_history"):
+            self.assertNotIn(key, app.session_state)

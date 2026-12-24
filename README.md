@@ -41,7 +41,7 @@ python -m streamlit run app.py
 
 - Imports accept CSV or the first sheet of XLS/XLSX files, up to 25 MB, 150 columns, 100,000 rows and 2 million cells.
 - Charts use up to 10,000 rows. Benchmark runs use up to 12,000 unique labeled rows, at most three training folds and one training job per app process.
-- The benchmark uses random splits for independent rows. For repeated entities or time-ordered data, use a split designed for that dataset.
+- Identical selected predictor rows stay together in the holdout and training folds. Use a time-aware or entity-aware split when your dataset has dependencies beyond exact repeats.
 - Uploaded datasets and computed results are scoped to the active Streamlit session. Starting a new dataset clears derived results. AI requests send computed summaries, column names and any aggregate preview shown in the chat disclosure to Groq.
 
 Built by [Karthik Pappala](https://github.com/karthikpappala).
