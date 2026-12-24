@@ -1,0 +1,21 @@
+[server]
+# Preserve the existing Hugging Face Spaces embedded upload configuration.
+enableCORS = false
+enableXsrfProtection = false
+maxUploadSize = 25
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+base = "light"
+primaryColor = "#196b52"
+backgroundColor = "#f5f7f4"
+secondaryBackgroundColor = "#ffffff"
+textColor = "#162d25"
+font = "sans serif"
+
+[theme.sidebar]
+backgroundColor = "#eaf0eb"
+secondaryBackgroundColor = "#ffffff"
+textColor = "#162d25"

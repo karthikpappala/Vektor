@@ -1,126 +1,270 @@
-"""Baseline model training — pure logic, no Streamlit."""
+"""Bounded tabular evaluation with independently fitted fold pipelines."""
+from threading import BoundedSemaphore
+
 import numpy as np
 import pandas as pd
+from sklearn.base import BaseEstimator, TransformerMixin
+from sklearn.compose import ColumnTransformer, make_column_selector
+from sklearn.dummy import DummyClassifier, DummyRegressor
 from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression, Ridge
-from sklearn.preprocessing import LabelEncoder, StandardScaler
-from sklearn.model_selection import train_test_split, cross_val_score
-from sklearn.metrics import accuracy_score, f1_score, mean_squared_error, r2_score
+from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, mean_absolute_error, mean_squared_error, r2_score
+from sklearn.model_selection import (
+    GroupKFold, GroupShuffleSplit, KFold, StratifiedGroupKFold, StratifiedKFold,
+    cross_val_score, train_test_split,
+)
 from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 try:
-    import lightgbm as lgb
-    lgb.basic._log_warning = lambda *a, **k: None
-    HAS_LGB = True
-except ImportError:
-    HAS_LGB = False
+    from lightgbm import LGBMClassifier, LGBMRegressor
+except (ImportError, OSError):
+    LGBMClassifier = LGBMRegressor = None
+
+MAX_TRAIN_ROWS = 12_000
+TRAIN_SLOTS = BoundedSemaphore(1)
+SEED = 42
 
 
-def detect_leaky_cols(df, feature_cols, target_col):
-    leaky = []
-    target_clean = df[target_col].astype(str)
-    for col in feature_cols:
-        grouped = pd.DataFrame({"f": df[col].astype(str), "t": target_clean}).dropna()
-        if grouped.empty or grouped["f"].nunique() < 2:
-            continue
-        purity = grouped.groupby("f")["t"].nunique()
-        hard = (purity == 1).mean() > 0.98 and grouped["f"].nunique() >= grouped["t"].nunique()
-        def majority(s): return s.value_counts(normalize=True).iloc[0]
-        wp = grouped.groupby("f")["t"].apply(majority)
-        gs = grouped.groupby("f").size()
-        soft_score = (wp * gs).sum() / len(grouped)
-        soft = soft_score > 0.92 and grouped["f"].nunique() <= 30
-        if hard or soft:
-            leaky.append(col)
-    return leaky
+class FeatureScreen(BaseEstimator, TransformerMixin):
+    """Learn feature exclusions exclusively from the current training partition."""
+
+    def fit(self, X, y):
+        self.feature_names_ = []
+        self.target_copies_ = []
+        target = pd.Series(y, index=X.index)
+        for col in X:
+            values = X[col]
+            if values.isna().mean() >= 0.5 or values.nunique() <= 1:
+                continue
+            if _is_target_copy(values, target):
+                self.target_copies_.append(col)
+            else:
+                self.feature_names_.append(col)
+        if not self.feature_names_:
+            raise ValueError("No usable predictors remain in a training fold. Choose different features or collect more data.")
+        return self
+
+    def transform(self, X):
+        data = X[self.feature_names_]
+        numeric = data.select_dtypes(include="number").astype(float)
+        categorical = data.drop(columns=numeric.columns).astype("string").fillna("(missing)").astype(object)
+        return pd.concat([numeric, categorical], axis=1)
 
 
-def prepare_features(df, feature_cols, target_col):
-    X_raw = df[feature_cols].copy()
-    y_raw = df[target_col].copy()
-    mask  = y_raw.notna()
-    X_raw, y_raw = X_raw[mask], y_raw[mask]
-    for col in X_raw.columns:
-        if X_raw[col].dtype == object:
-            X_raw[col] = X_raw[col].fillna("__missing__")
-            le = LabelEncoder()
-            X_raw[col] = le.fit_transform(X_raw[col].astype(str))
-        else:
-            X_raw[col] = X_raw[col].fillna(X_raw[col].median())
-    return X_raw, y_raw
+def _is_target_copy(values, target):
+    observed = values.notna()
+    if not observed.any():
+        return False
+    target_labels = target.nunique()
+    values, target = values[observed], target[observed]
+    if pd.api.types.is_numeric_dtype(values) and pd.api.types.is_numeric_dtype(target):
+        if np.array_equal(values.to_numpy(dtype=float), target.to_numpy(dtype=float)):
+            return True
+    if values.astype(str).eq(target.astype(str)).all():
+        return True
+    # Require a one-to-one mapping with high agreement for every label. This
+    # avoids confusing a majority-class predictor with a copy of the target.
+    count = values.nunique()
+    if not 2 <= count <= 20 or count != target_labels or target.nunique() != target_labels:
+        return False
+    table = pd.crosstab(values, target).to_numpy()
+    dominant = table.argmax(axis=1)
+    if np.unique(dominant).size != count:
+        return False
+    matched = table[np.arange(count), dominant]
+    predictor_totals = table.sum(axis=1)
+    target_totals = table.sum(axis=0)[dominant]
+    if (matched == predictor_totals).all() and (matched >= 3).all():
+        return True
+    return bool(
+        (matched >= 10).all()
+        and matched.sum() / table.sum() >= 0.97
+        and (matched / predictor_totals >= 0.95).all()
+        and (matched / target_totals >= 0.95).all()
+    )
 
 
-def train_models(df, target_col, id_cols):
-    all_candidates  = [c for c in df.columns if c not in id_cols and df[c].nunique() > 1]
-    feature_cols    = [c for c in all_candidates if c != target_col]
-    feature_cols    = [c for c in feature_cols if df[c].isnull().mean() < 0.5]
-    leaky_cols      = detect_leaky_cols(df, feature_cols, target_col)
-    feature_cols    = [c for c in feature_cols if c not in leaky_cols]
+def build_pipeline(model):
+    numeric = Pipeline([
+        ("impute", SimpleImputer(strategy="median", keep_empty_features=True)),
+        ("scale", StandardScaler()),
+    ])
+    features = ColumnTransformer([
+        ("numeric", numeric, make_column_selector(dtype_include=np.number)),
+        ("categories", OneHotEncoder(handle_unknown="infrequent_if_exist", min_frequency=3, max_categories=24),
+         make_column_selector(dtype_exclude=np.number)),
+    ], sparse_threshold=1.0)
+    return Pipeline([("screen", FeatureScreen()), ("preprocess", features), ("model", model)])
 
-    X, y_raw = prepare_features(df, feature_cols, target_col)
-    n_unique  = y_raw.nunique()
-    is_clf    = y_raw.dtype == object or n_unique <= 20
-    task      = "classification" if is_clf else "regression"
 
-    if is_clf:
-        le = LabelEncoder()
-        y  = le.fit_transform(y_raw.astype(str))
+def infer_task(y):
+    values = y.dropna()
+    if not pd.api.types.is_numeric_dtype(values) or pd.api.types.is_bool_dtype(values):
+        return "classification"
+    unique = values.unique()
+    return "classification" if 2 <= len(unique) <= 10 and np.equal(unique, np.round(unique)).all() else "regression"
+
+
+def split_data(df, target, feature_cols, task):
+    clean = df.loc[:, [*feature_cols, target]].dropna(subset=[target]).drop_duplicates().reset_index(drop=True)
+    if len(clean) < 24:
+        raise ValueError("Use at least 24 unique rows with a known target.")
+    classification = task == "classification"
+    if classification:
+        y = clean[target].astype(str)
+        counts = y.value_counts()
+        if len(counts) < 2 or len(counts) > 30 or counts.min() < 5:
+            raise ValueError("Classification needs 2–30 classes with at least 5 rows per class after removing exact duplicates.")
     else:
-        y = y_raw.values.astype(float)
-
-    if len(X) < 10:
-        raise ValueError("Not enough rows to train (need ≥ 10 clean rows).")
-
-    test_size = 0.2 if len(X) >= 50 else 0.3
-    try:
-        stratify = y if (is_clf and n_unique <= 20 and min(np.bincount(y)) >= 2) else None
-    except Exception:
-        stratify = None
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=test_size, random_state=42, stratify=stratify)
-
-    if is_clf:
-        models = {
-            "Random Forest": RandomForestClassifier(n_estimators=100, random_state=42, n_jobs=1),
-            "Logistic Regression": Pipeline([("sc", StandardScaler()),
-                                             ("m", LogisticRegression(max_iter=1000, random_state=42))]),
-        }
-        if HAS_LGB:
-            models["LightGBM"] = lgb.LGBMClassifier(n_estimators=100, random_state=42, verbose=-1)
-    else:
-        models = {
-            "Random Forest": RandomForestRegressor(n_estimators=100, random_state=42, n_jobs=1),
-            "Ridge Regression": Pipeline([("sc", StandardScaler()), ("m", Ridge())]),
-        }
-        if HAS_LGB:
-            models["LightGBM"] = lgb.LGBMRegressor(n_estimators=100, random_state=42, verbose=-1)
-
-    cv_folds  = min(5, max(2, min(np.bincount(y)) if is_clf else 5))
-    cv_score  = "accuracy" if is_clf else "r2"
-    results   = {}
-    for name, model in models.items():
-        model.fit(X_train, y_train)
-        y_pred = model.predict(X_test)
         try:
-            cv = cross_val_score(model, X, y, cv=cv_folds, scoring=cv_score, n_jobs=1)
-            cv_mean, cv_std = round(cv.mean() * 100, 1), round(cv.std() * 100, 1)
-        except Exception:
-            cv_mean = cv_std = None
-        if is_clf:
-            avg = "binary" if n_unique == 2 else "weighted"
-            acc = round(accuracy_score(y_test, y_pred) * 100, 1)
-            f1  = round(f1_score(y_test, y_pred, average=avg, zero_division=0) * 100, 1)
-            results[name] = {"Accuracy": acc, "F1 Score": f1,
-                              "primary": acc, "cv_mean": cv_mean, "cv_std": cv_std}
+            y = pd.to_numeric(clean[target], errors="raise").astype(float)
+        except (ValueError, TypeError) as exc:
+            raise ValueError("Regression requires a numeric target.") from exc
+        if y.nunique() < 2:
+            raise ValueError("Choose a target with at least two distinct values.")
+    available = len(clean)
+    if available > MAX_TRAIN_ROWS:
+        if classification:
+            reserved = y.groupby(y, group_keys=False).sample(n=5, random_state=SEED)
+            remainder = y.drop(reserved.index).sample(n=MAX_TRAIN_ROWS - len(reserved), random_state=SEED)
+            keep = reserved.index.append(remainder.index)
         else:
-            rmse = round(np.sqrt(mean_squared_error(y_test, y_pred)), 4)
-            r2   = round(r2_score(y_test, y_pred) * 100, 1)
-            results[name] = {"R² Score": r2, "RMSE": rmse,
-                              "primary": r2, "cv_mean": cv_mean, "cv_std": cv_std}
+            keep = clean.sample(n=MAX_TRAIN_ROWS, random_state=SEED).index
+        clean, y = clean.loc[keep], y.loc[keep]
+    stratify = y if classification else None
+    if classification:
+        test_size = max(int(np.ceil(len(y) * 0.2)), len(counts))
+    else:
+        test_size = 0.2
+    X = clean[feature_cols]
+    groups = _predictor_groups(X)
+    if not groups.duplicated().any():
+        train, test, y_train, y_test = train_test_split(
+            X, y, test_size=test_size, random_state=SEED, stratify=stratify,
+        )
+        if classification and (y_test.nunique() < len(counts) or y_train.value_counts().min() < 2):
+            raise ValueError("Some classes are too rare for this split. Collect more examples or combine sparse labels.")
+        return train, test, y_train, y_test, available
 
+    if groups.nunique() < 4:
+        raise ValueError("Use at least four distinct predictor rows for a separate holdout and training folds.")
+    splitter = GroupShuffleSplit(n_splits=24, test_size=0.2, random_state=SEED)
+    candidates = []
+    if classification:
+        proportions = y.value_counts(normalize=True)
+    for train_rows, test_rows in splitter.split(X, y, groups):
+        if len(train_rows) < 12 or len(test_rows) < 4 or groups.iloc[train_rows].nunique() < 3:
+            continue
+        score = abs(len(test_rows) / len(y) - 0.2)
+        if classification:
+            train_classes = pd.DataFrame({"label": y.iloc[train_rows], "group": groups.iloc[train_rows]})
+            test_proportions = y.iloc[test_rows].value_counts(normalize=True)
+            groups_per_class = train_classes.groupby("label")["group"].nunique()
+            groups_per_class = groups_per_class.reindex(proportions.index, fill_value=0)
+            if len(test_proportions) != len(proportions) or groups_per_class.min() < 2:
+                continue
+            score += (proportions - test_proportions).abs().sum()
+        candidates.append((score, train_rows, test_rows))
+    if not candidates:
+        raise ValueError("Can't create a reliable holdout without splitting identical predictor rows. Add distinct training examples.")
+    _, train_rows, test_rows = min(candidates, key=lambda candidate: candidate[0])
+    return X.iloc[train_rows], X.iloc[test_rows], y.iloc[train_rows], y.iloc[test_rows], available
+
+
+def _predictor_groups(frame):
+    return pd.util.hash_pandas_object(frame, index=False)
+
+
+def _training_folds(X, y, classification):
+    groups = _predictor_groups(X)
+    if not groups.duplicated().any():
+        if classification:
+            folds = min(3, int(y.value_counts().min()))
+            return StratifiedKFold(n_splits=folds, shuffle=True, random_state=SEED)
+        return KFold(n_splits=3, shuffle=True, random_state=SEED)
+    if not classification:
+        return list(GroupKFold(n_splits=3).split(X, y, groups))
+
+    classes = y.nunique()
+    for folds in (3, 2):
+        if y.value_counts().min() < folds:
+            continue
+        for seed in (SEED, SEED + 1, SEED + 2):
+            splitter = StratifiedGroupKFold(n_splits=folds, shuffle=True, random_state=seed)
+            splits = list(splitter.split(X, y, groups))
+            if all(y.iloc[train].nunique() == classes and y.iloc[val].nunique() == classes for train, val in splits):
+                return splits
+    raise ValueError("Can't preserve all labels in separate training folds. Add distinct examples for each class.")
+
+
+def train_models(df, target_col, excluded_cols=(), task=None):
+    feature_cols = [col for col in df if col != target_col and col not in excluded_cols]
+    if not feature_cols:
+        raise ValueError("Select at least one predictor column.")
+    task = task or infer_task(df[target_col])
+    if not TRAIN_SLOTS.acquire(blocking=False):
+        raise ValueError("The benchmark worker is busy. Try again once the current run finishes.")
+    try:
+        return _evaluate(df, target_col, feature_cols, task)
+    finally:
+        TRAIN_SLOTS.release()
+
+
+def _evaluate(df, target, features, task):
+    X_train, X_test, y_train, y_test, available = split_data(df, target, features, task)
+    classification = task == "classification"
+    if classification:
+        models = {
+            "Dummy · majority class": DummyClassifier(strategy="most_frequent"),
+            "Logistic regression": LogisticRegression(max_iter=600, class_weight="balanced", random_state=SEED),
+            "Random forest": RandomForestClassifier(n_estimators=80, min_samples_leaf=2, class_weight="balanced", n_jobs=1, random_state=SEED),
+        }
+        if LGBMClassifier is not None:
+            models["LightGBM"] = LGBMClassifier(n_estimators=100, verbosity=-1, n_jobs=1, random_state=SEED, class_weight="balanced")
+        scoring = "f1_macro"
+    else:
+        models = {
+            "Dummy · median": DummyRegressor(strategy="median"),
+            "Ridge regression": Ridge(solver="lsqr"),
+            "Random forest": RandomForestRegressor(n_estimators=80, min_samples_leaf=2, n_jobs=1, random_state=SEED),
+        }
+        if LGBMRegressor is not None:
+            models["LightGBM"] = LGBMRegressor(n_estimators=100, verbosity=-1, n_jobs=1, random_state=SEED)
+        scoring = "neg_mean_absolute_error"
+
+    cv = _training_folds(X_train, y_train, classification)
+    results = {}
+    for name, model in models.items():
+        scores = cross_val_score(build_pipeline(model), X_train, y_train, cv=cv, scoring=scoring, n_jobs=1, error_score="raise")
+        results[name] = {
+            "cv_mean": float(scores.mean() if classification else -scores.mean()),
+            "cv_std": float(scores.std()),
+        }
+    pick = max if classification else min
+    winner = pick(results, key=lambda name: results[name]["cv_mean"])
+    baseline = next(iter(models))
+    # Freeze the model choice before opening the holdout.
+    for name in dict.fromkeys([baseline, winner]):
+        fitted = build_pipeline(models[name]).fit(X_train, y_train)
+        predictions = fitted.predict(X_test)
+        if classification:
+            results[name].update({"Macro F1": f1_score(y_test, predictions, average="macro", zero_division=0),
+                                  "Accuracy": accuracy_score(y_test, predictions)})
+        else:
+            results[name].update({"MAE": mean_absolute_error(y_test, predictions),
+                                  "RMSE": float(np.sqrt(mean_squared_error(y_test, predictions))),
+                                  "R²": r2_score(y_test, predictions)})
+        if name == winner:
+            screen = fitted.named_steps["screen"]
+            matrix = None
+            if classification:
+                labels = sorted(y_train.unique())
+                matrix = pd.DataFrame(confusion_matrix(y_test, predictions, labels=labels), index=labels, columns=labels)
     return {
-        "results": results, "task": task, "target": target_col,
-        "n_total": len(X), "n_features": len(feature_cols),
-        "n_test": len(X_test), "cv_folds": cv_folds,
-        "leaky_cols": leaky_cols, "feature_cols": feature_cols,
+        "results": results, "task": task, "target": target, "winner": winner, "baseline": baseline,
+        "n_available": available, "n_total": len(X_train) + len(X_test), "n_test": len(X_test),
+        "cv_folds": cv.get_n_splits() if hasattr(cv, "get_n_splits") else len(cv), "leaky_cols": screen.target_copies_,
+        "feature_cols": screen.feature_names_, "confusion_matrix": matrix,
     }

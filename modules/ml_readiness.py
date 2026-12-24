@@ -4,7 +4,7 @@ import pandas as pd
 
 
 def detect_problem_type(df, cat_cols, anal_num_cols, id_cols):
-    text_cols = [c for c in cat_cols if df[c].dropna().str.len().mean() > 80]
+    text_cols = [c for c in cat_cols if df[c].dropna().astype(str).str.len().mean() > 80]
     if text_cols:
         return ("NLP / Text Classification",
                 f"Detected {len(text_cols)} long-text column(s): {', '.join(text_cols[:2])}.",
@@ -14,19 +14,19 @@ def detect_problem_type(df, cat_cols, anal_num_cols, id_cols):
                  for kw in ["date","time","year","month","day","timestamp"])]
     if date_like and anal_num_cols:
         return ("Time Series Forecasting",
-                f"Found temporal column(s): {', '.join(date_like[:2])}. Suited for ARIMA / LSTM.",
+                f"Found temporal column(s): {', '.join(date_like[:2])}. Check whether the prediction needs a chronological split.",
                 "📈", [])
 
     for col in cat_cols:
         if df[col].nunique() == 2:
             return ("Binary Classification",
-                    f"Column '{col}' has 2 unique values — likely your target.",
+                    f"Column '{col}' has 2 unique values and may be a target.",
                     "🎯", [c for c in df.columns if c != col and c not in id_cols])
 
     for col in cat_cols:
         if 2 < df[col].nunique() <= 20:
             return ("Multi-class Classification",
-                    f"Column '{col}' has {df[col].nunique()} categories — likely your target.",
+                    f"Column '{col}' has {df[col].nunique()} categories and may be a target.",
                     "🏷️", [c for c in df.columns if c != col and c not in id_cols])
 
     if anal_num_cols:
@@ -63,7 +63,7 @@ def get_feature_importance(df, anal_num_cols, cat_cols):
     for col in anal_num_cols:
         data = df[col].dropna()
         cv = abs(data.std() / data.mean()) if data.mean() != 0 else data.std()
-        scores[col] = min(cv, 5.0)
+        scores[col] = min(cv, 5.0) if np.isfinite(cv) else 0.0
     for col in cat_cols:
         counts = df[col].value_counts(normalize=True)
         entropy = -(counts * np.log(counts + 1e-9)).sum()
@@ -95,7 +95,7 @@ def get_preprocessing_steps(df, anal_num_cols, cat_cols, const_cols, id_cols, pr
     high_skew = [c for c in anal_num_cols if abs(df[c].skew()) > 1.5]
     if high_skew:
         steps.append(("medium","📐","Fix Skewed Distributions",
-                       f"Apply log1p to: {', '.join(high_skew[:3])}."))
+                       f"Inspect the distribution of: {', '.join(high_skew[:3])}."))
     if anal_num_cols:
         steps.append(("medium","⚖️","Scale Numeric Features",
                        "Apply StandardScaler before training."))
@@ -103,7 +103,7 @@ def get_preprocessing_steps(df, anal_num_cols, cat_cols, const_cols, id_cols, pr
     low_card  = [c for c in cat_cols if 2 <= df[c].nunique() <= 50]
     if high_card:
         steps.append(("medium","🏷️","Encode High-Cardinality Cols",
-                       f"Target encode: {', '.join(high_card[:3])}."))
+                       f"Group rare values before encoding: {', '.join(high_card[:3])}."))
     if low_card:
         steps.append(("low","🔤","One-Hot Encode Categoricals",
                        f"pd.get_dummies() on: {', '.join(low_card[:3])}."))
