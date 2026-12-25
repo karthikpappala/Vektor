@@ -1,5 +1,23 @@
 # Vektor
 
+## Problem
+
+A spreadsheet needs data-quality checks and a reproducible baseline before a model score is useful.
+
+## Approach
+
+Profile CSV or Excel data, inspect Pearson correlations, choose a target, and fit preprocessing inside the training folds. Compare models against a dummy baseline on a separate holdout.
+
+## Results
+
+A fresh run on the bundled sample gave **0.953 holdout macro F1** for LightGBM, versus **0.387** for the dummy baseline on 114 holdout rows.
+
+![Reproduced benchmark output from the Vektor sample.](docs/project-output.png)
+
+*Reproduced benchmark output from the Vektor sample.*
+
+## Project notes
+
 Explore a spreadsheet, compare tabular ML baselines, and inspect the evidence behind the results.
 
 [Hugging Face Space](https://huggingface.co/spaces/Karthikp1703/Vektor)
